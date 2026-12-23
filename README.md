@@ -20,6 +20,68 @@ Installation
 ```
 * Add the `_cake_routes_` cache settings in your `config/app_local.php`.
 
+```php
+    'Cache' => [
+        // ...
+        '_cake_routes_' => [
+            'className' => \Cake\Cache\Engine\ApcuEngine::class,
+            'prefix' => 'myapp_cake_routes_',
+            'duration' => '+1 year',
+        ],
+    ],
+```
+
+What a cache hit skips
+----------------------
+
+When the route collection comes from the cache, neither your application's `routes()` nor the plugins' `routes()`
+(`pluginRoutes()`) runs. Only what is stored in the route collection is restored. Anything else those methods do,
+such as `Router::addUrlFilter()`, silently stops happening, so move it to `bootstrap()`.
+
+Everything in the collection must be serializable. Register route middleware by class name
+(`$routes->registerMiddleware('name', SomeMiddleware::class)`) rather than as an instance that holds a closure,
+as `BodyParserMiddleware` does. If something cannot be serialized, a `FailedRouteCacheException` names it.
+
+Operating the cache
+-------------------
+
+**Disable it in development**, or changes to your routes will not show up:
+
+```php
+    ->add(new \CakeDC\CachedRouting\Routing\Middleware\CachedRoutingMiddleware(
+        $this,
+        Configure::read('debug') ? null : '_cake_routes_',
+    ))
+```
+
+**Engine.** APCu is the fastest, but each PHP server has its own copy and the command line cannot clear the one
+PHP-FPM uses. Use `File` or `Redis` if you need to clear the cache from the command line.
+
+**Deploying.** A cached collection is used until it expires or is removed, so clear it when your routes change.
+`bin/cake cache clear_all` does not clear the APCu cache of PHP-FPM: reload PHP-FPM, or change the cache key on each
+release. The key is the third constructor argument (`routeCollection` by default):
+
+```php
+    new CachedRoutingMiddleware($this, '_cake_routes_', 'routes_' . Configure::read('App.version'))
+```
+
+`App.version` stands for whatever identifies a release in your application. A new key also keeps releases that share
+`tmp/` or a cache server from reading each other's routes.
+
+Checking that routes can be cached
+----------------------------------
+
+To fail a deploy or CI job before the problem reaches users, load the plugin and run the check command:
+
+```bash
+bin/cake plugin load CakeDC/CachedRouting
+bin/cake cached_routing check
+```
+
+It exits with an error and names the element that cannot be serialized. It checks the routes as the console loads
+them, so routes that are only added for web requests are not covered. Loading the plugin is only needed for this
+command.
+
 Requirements
 ------------
 

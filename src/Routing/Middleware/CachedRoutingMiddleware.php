@@ -19,6 +19,7 @@ use Cake\Routing\RouteCollection;
 use Cake\Routing\Router;
 use Cake\Routing\RoutingApplicationInterface;
 use CakeDC\CachedRouting\Routing\Exception\FailedRouteCacheException;
+use CakeDC\CachedRouting\Routing\RouteCollectionInspector;
 use Exception;
 use InvalidArgumentException;
 
@@ -44,15 +45,28 @@ class CachedRoutingMiddleware extends RoutingMiddleware
     protected ?string $cacheConfig;
 
     /**
+     * The key the route collection is stored under
+     *
+     * @var string
+     */
+    protected string $cacheKey;
+
+    /**
      * Constructor
      *
      * @param \Cake\Routing\RoutingApplicationInterface $app The application instance that routes are defined on.
      * @param string|null $cacheConfig The cache config name to use or null to disable routes cache
+     * @param string|null $cacheKey The cache key, for example to include the application version.
+     *   Defaults to ROUTE_COLLECTION_CACHE_KEY.
      */
-    public function __construct(RoutingApplicationInterface $app, ?string $cacheConfig = null)
-    {
+    public function __construct(
+        RoutingApplicationInterface $app,
+        ?string $cacheConfig = null,
+        ?string $cacheKey = null,
+    ) {
         parent::__construct($app);
         $this->cacheConfig = $cacheConfig;
+        $this->cacheKey = $cacheKey ?? static::ROUTE_COLLECTION_CACHE_KEY;
     }
 
     /**
@@ -73,30 +87,36 @@ class CachedRoutingMiddleware extends RoutingMiddleware
      */
     protected function buildRouteCollection(): RouteCollection
     {
-        if (Cache::enabled() && $this->cacheConfig !== null) {
-            try {
-                $cached = Cache::remember(static::ROUTE_COLLECTION_CACHE_KEY, function () {
-                    return $this->prepareRouteCollection();
-                }, $this->cacheConfig);
-                if ($cached instanceof RouteCollection) {
-                    return $cached;
-                } else {
-                    Cache::delete(static::ROUTE_COLLECTION_CACHE_KEY, $this->cacheConfig);
-                }
-            } catch (InvalidArgumentException $e) {
-                throw $e;
-            } catch (Exception $e) {
-                throw new FailedRouteCacheException(
-                    'Unable to cache route collection. Cached routes must be serializable. Check for route-specific
-                    middleware or other unserializable settings in your routes. The original exception message can
-                    show what type of object failed to serialize.',
-                    null,
-                    $e,
-                );
-            }
+        if (!Cache::enabled() || $this->cacheConfig === null) {
+            return $this->prepareRouteCollection();
         }
 
-        return $this->prepareRouteCollection();
+        $cached = Cache::read($this->cacheKey, $this->cacheConfig);
+        if ($cached instanceof RouteCollection) {
+            return $cached;
+        }
+        if ($cached !== null) {
+            Cache::delete($this->cacheKey, $this->cacheConfig);
+
+            return $this->prepareRouteCollection();
+        }
+
+        // Outside the try: errors in routes() are not cache errors.
+        $routeCollection = $this->prepareRouteCollection();
+        try {
+            Cache::write($this->cacheKey, $routeCollection, $this->cacheConfig);
+        } catch (InvalidArgumentException $e) {
+            throw $e;
+        } catch (Exception $e) {
+            $offender = RouteCollectionInspector::findUnserializable($routeCollection);
+            $reason = $offender === null
+                ? 'See the previous exception for the cause.'
+                : "Cached routes must be serializable, and {$offender} is not.";
+
+            throw new FailedRouteCacheException("Unable to cache route collection. {$reason}", null, $e);
+        }
+
+        return $routeCollection;
     }
 
     /**
