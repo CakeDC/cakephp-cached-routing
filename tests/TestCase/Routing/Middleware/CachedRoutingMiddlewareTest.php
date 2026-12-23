@@ -14,7 +14,10 @@ declare(strict_types=1);
 namespace CakeDC\CachedRouting\Test\TestCase\Routing\Middleware;
 
 use Cake\Cache\Cache;
+use Cake\Cache\Exception\CacheWriteException;
+use Cake\Http\Middleware\BodyParserMiddleware;
 use Cake\Http\Response;
+use Cake\Http\ServerRequest;
 use Cake\Http\ServerRequestFactory;
 use Cake\Routing\RouteBuilder;
 use Cake\Routing\RouteCollection;
@@ -23,8 +26,11 @@ use Cake\TestSuite\TestCase;
 use CakeDC\CachedRouting\Routing\Exception\FailedRouteCacheException;
 use CakeDC\CachedRouting\Routing\Middleware\CachedRoutingMiddleware;
 use CakeDC\CachedRouting\Test\App\Application;
+use CakeDC\CachedRouting\Test\App\FailingWriteEngine;
 use CakeDC\CachedRouting\Test\App\TestRequestHandler;
 use CakeDC\CachedRouting\Test\App\UnserializableMiddleware;
+use Closure;
+use RuntimeException;
 
 class CachedRoutingMiddlewareTest extends TestCase
 {
@@ -100,5 +106,99 @@ class CachedRoutingMiddlewareTest extends TestCase
         $this->assertInstanceOf(Response::class, $response);
         $this->assertNull(Cache::read(CachedRoutingMiddleware::ROUTE_COLLECTION_CACHE_KEY, $cacheConfigName));
         $this->assertInstanceOf(RouteCollection::class, Router::getRouteCollection());
+    }
+
+    public function testFailureNamesMiddleware(): void
+    {
+        $middleware = $this->middlewareFor(function (RouteBuilder $routes): void {
+            $routes->registerMiddleware('bodyParser', new BodyParserMiddleware());
+        });
+
+        $this->expectException(FailedRouteCacheException::class);
+        $this->expectExceptionMessage('_middleware[bodyParser]');
+        $middleware->process($this->articlesRequest(), new TestRequestHandler());
+    }
+
+    public function testFailureNamesRoute(): void
+    {
+        $middleware = $this->middlewareFor(function (RouteBuilder $routes): void {
+            $routes->connect('/closure', ['controller' => 'Articles', 'action' => 'index', 'callback' => fn() => null]);
+        });
+
+        $this->expectException(FailedRouteCacheException::class);
+        $this->expectExceptionMessage('route /closure');
+        $middleware->process($this->articlesRequest(), new TestRequestHandler());
+    }
+
+    public function testRoutesErrorIsNotReportedAsCacheFailure(): void
+    {
+        $middleware = $this->middlewareFor(function (): void {
+            throw new RuntimeException('broken routes');
+        });
+
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessage('broken routes');
+        $middleware->process($this->articlesRequest(), new TestRequestHandler());
+    }
+
+    public function testWriteFailureDoesNotBlameSerialization(): void
+    {
+        Cache::setConfig('_cake_router_', ['className' => FailingWriteEngine::class, 'path' => CACHE]);
+        $middleware = new CachedRoutingMiddleware(new Application(), '_cake_router_');
+
+        try {
+            $middleware->process($this->articlesRequest(), new TestRequestHandler());
+            $this->fail('Expected FailedRouteCacheException');
+        } catch (FailedRouteCacheException $e) {
+            $this->assertStringStartsWith('Unable to cache route collection.', $e->getMessage());
+            $this->assertStringNotContainsString('serializable', $e->getMessage());
+            $this->assertInstanceOf(CacheWriteException::class, $e->getPrevious());
+        }
+    }
+
+    public function testCustomCacheKey(): void
+    {
+        Cache::setConfig('_cake_router_', [
+            'engine' => 'File',
+            'path' => CACHE,
+        ]);
+        $middleware = new CachedRoutingMiddleware(new Application(), '_cake_router_', 'routes_v2');
+        $middleware->process($this->articlesRequest(), new TestRequestHandler());
+
+        $this->assertInstanceOf(RouteCollection::class, Cache::read('routes_v2', '_cake_router_'));
+        $this->assertNull(Cache::read('routeCollection', '_cake_router_'));
+    }
+
+    public function testCachedRoutesAreReused(): void
+    {
+        $calls = 0;
+        $middleware = $this->middlewareFor(function (RouteBuilder $routes) use (&$calls): void {
+            $calls++;
+            $routes->connect('/articles', ['controller' => 'Articles', 'action' => 'index']);
+        });
+
+        $middleware->process($this->articlesRequest(), new TestRequestHandler());
+        Router::reload();
+        $middleware->process($this->articlesRequest(), new TestRequestHandler());
+
+        $this->assertSame(1, $calls);
+        $this->assertCount(1, Router::getRouteCollection()->routes());
+    }
+
+    protected function middlewareFor(Closure $routes): CachedRoutingMiddleware
+    {
+        Cache::setConfig('_cake_router_', [
+            'engine' => 'File',
+            'path' => CACHE,
+        ]);
+        $app = $this->createMock(Application::class);
+        $app->method('routes')->willReturnCallback($routes);
+
+        return new CachedRoutingMiddleware($app, '_cake_router_');
+    }
+
+    protected function articlesRequest(): ServerRequest
+    {
+        return ServerRequestFactory::fromGlobals(['REQUEST_URI' => '/articles']);
     }
 }
